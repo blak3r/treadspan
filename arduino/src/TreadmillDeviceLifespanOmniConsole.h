@@ -4,6 +4,7 @@
 #include "globals.h"
 #include "TreadmillDevice.h"
 #include "HasElapsed.h"
+#include "OmniActivity.h"
 
 /**
  * Simple helper to estimate miles-per-hour from the integer “speed” value.
@@ -36,7 +37,7 @@ class TreadmillDeviceLifespanOmniConsole : public TreadmillDevice {
     void loopHandler() override {
       if (!consoleIsConnected) {
         connectionStateMachine();
-      } else {
+      } else if (consoleWriteCharacteristic) {
         sendNextOpcodeIfAppropriate();
       }
     }
@@ -133,8 +134,11 @@ private:
     void startScanForBLEPeripherals() {
       Debug.printf("Scanning for LifeSpan Omni Console...\n");
       foundConsole = false;
-      NimBLEDevice::getScan()->setScanCallbacks(&mScanCallbacks, false);
-      NimBLEDevice::getScan()->start(3000, false, true);
+      auto* scan = NimBLEDevice::getScan();
+      // Some Omni consoles put the LifeSpan name only in the scan response.
+      scan->setActiveScan(true);
+      scan->setScanCallbacks(&mScanCallbacks, false);
+      scan->start(3000, false, true);
     }
 
     // -----------------------------------------------------------------------
@@ -153,8 +157,9 @@ private:
           if (advertisedDevice->haveName()) {
               std::string devName = advertisedDevice->getName();
               if (devName.rfind(CONSOLE_NAME_PREFIX, 0) == 0) {
-                  Debug.printf("Found 'LifeSpan-TM' at %s\n",
-                      advertisedDevice->getAddress().toString().c_str());
+                  Debug.printf("Found '%s' at %s (scan response: %u bytes)\n",
+                      devName.c_str(), advertisedDevice->getAddress().toString().c_str(),
+                      static_cast<unsigned>(advertisedDevice->getPayload().size() - advertisedDevice->getAdvLength()));
                   // Mark found so we can connect
                   NimBLEDevice::getScan()->stop();
                   mParent->foundConsoleAddress = advertisedDevice->getAddress();
@@ -184,8 +189,14 @@ private:
       foundConsole = false; consoleIsConnected = false; //mark them as fails, gets fixed if makes till end.
       consoleWriteCharacteristic = nullptr;
       consoleNotifyCharacteristic = nullptr;
-      consoleClient = NimBLEDevice::createClient();
-      consoleClient->setClientCallbacks(&mClientCallbacks);
+      if (!consoleClient) {
+        consoleClient = NimBLEDevice::createClient();
+        if (!consoleClient) {
+          Debug.println("No BLE client available for Omni console.");
+          return;
+        }
+        consoleClient->setClientCallbacks(&mClientCallbacks, false);
+      }
 
       Debug.printf("Attempting to connect to: %s\n", foundConsoleAddress.toString().c_str());
       if (!consoleClient->connect(foundConsoleAddress)) {
@@ -211,19 +222,22 @@ private:
       // We attach ourselves as a global instance for the callback
       globalInstance = this;
 
-      if (consoleNotifyCharacteristic->canNotify()) {
-        consoleNotifyCharacteristic->subscribe(true, onConsoleNotify);
-        Debug.printf("Subbed to notifications on FFF1.\n");
-      }
-
-      // FFF2 = write
-      consoleWriteCharacteristic = service->getCharacteristic(CONSOLE_CHAR_UUID_FFF2);
-      if (!consoleWriteCharacteristic || !consoleWriteCharacteristic->canWrite()) {
-        Debug.printf("FFF2 characteristic not found or not writable.\n");
+      auto* write = service->getCharacteristic(CONSOLE_CHAR_UUID_FFF2);
+      if (!write || (!write->canWrite() && !write->canWriteNoResponse())) {
+        Debug.println("FFF2 characteristic not found or not writable.");
         consoleClient->disconnect();
-        consoleWriteCharacteristic = nullptr;
         return;
       }
+
+      // TR1200Pro streams activity on FFF1. Only older consoles need A1 queries.
+      consoleWriteCharacteristic = write->canWrite() ? write : nullptr;
+      if (!consoleNotifyCharacteristic->canNotify() ||
+          !consoleNotifyCharacteristic->subscribe(true, onConsoleNotify)) {
+        Debug.println("Failed to subscribe to FFF1.");
+        consoleClient->disconnect();
+        return;
+      }
+      Debug.println(consoleWriteCharacteristic ? "Omni: polling FFF2" : "Omni: listening on FFF1");
 
       consoleIsConnected = true;
       foundConsole = true;
@@ -239,7 +253,7 @@ private:
         InternalClientCallback(TreadmillDeviceLifespanOmniConsole* parent) : mParent(parent) {}
         void onConnect(NimBLEClient* pclient) override {
             Debug.printf("Console client connected.\n");
-            mParent->consoleIsConnected = true;
+            // Wait for service discovery and subscription before polling.
         }
         void onDisconnect(NimBLEClient* pclient, int reason) override {
             Debug.printf("!!! Console client disconnected.\n");
@@ -302,6 +316,26 @@ private:
         globalInstance->handleConsoleNotification(data, length); // allow us to get access to class variables.
     }
 
+    OmniActivity activity;
+
+    void handleStream(const uint8_t* data, size_t length) {
+      const auto event = activity.receive(data, length);
+      if (event == OmniActivity::Event::Ignore) return;
+
+      if (event == OmniActivity::Event::Start) {
+        gSteps = 0;
+        sessionStartedDetected();
+      }
+      if (gSteps != activity.sessionSteps()) {
+        gSteps = activity.sessionSteps();
+        Debug.printf("Steps: %u\n", gSteps);
+      }
+      if (event == OmniActivity::Event::End) {
+        if (gSteps) sessionEndedDetected();
+        else gIsTreadmillActive = false;
+      }
+    }
+
     void handleConsoleNotification(uint8_t* data, size_t length) {
       if (VERBOSE_LOGGING) {
           Debug.printf("RESP %02X: ", lastConsoleCommandIndex);
@@ -310,6 +344,12 @@ private:
           }
           Debug.println("");
       }
+
+      if (!consoleWriteCharacteristic) {
+        handleStream(data, length);
+        return;
+      }
+      if (length < 5) return;
 
       // Parse the response
       switch (lastConsoleCommandOpcode) {
